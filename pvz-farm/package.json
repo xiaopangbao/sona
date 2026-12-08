@@ -1,0 +1,12 @@
+{
+  "name": "pvz-farm-backend",
+  "version": "1.0.0",
+  "description": "植物大战僵尸(农庄版) 后端 - 从 MySQL 读取植物配置",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "mysql2": "^3.9.7"
+  }
+}

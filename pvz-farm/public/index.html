@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>农庄大战僵尸 - 植物大战僵尸(农庄版)</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="logo">🌾 农庄大战僵尸</div>
+      <div id="sunDisplay">
+        <span class="sunIcon">☀️</span>
+        <span id="sunCount">150</span>
+      </div>
+    </header>
+
+    <div id="gameArea">
+      <div id="lawnWrap">
+        <div id="seedBank"></div>
+        <div id="canvasWrap">
+          <canvas id="game" width="1050" height="600"></canvas>
+          <!-- 放置提示 -->
+          <div id="plantHint"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="hud">
+      <span id="waveInfo">第 1 波</span>
+      <span id="killInfo">击杀: 0</span>
+      <button id="restartBtn">重新开始</button>
+    </div>
+
+    <div id="overlay" class="hidden">
+      <div id="overlayBox">
+        <h2 id="overlayTitle">游戏结束</h2>
+        <p id="overlayMsg"></p>
+        <button id="overlayBtn">再来一局</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="game.js"></script>
+</body>
+</html>

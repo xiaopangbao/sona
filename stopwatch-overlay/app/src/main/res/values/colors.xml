@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="transparent">#00000000</color>
+    <color name="overlay_bg">#B3303030</color>
+    <color name="running_color">#4CAF50</color>
+    <color name="paused_color">#FF9800</color>
+    <color name="text_white">#FFFFFF</color>
+    <color name="primary_dark">#000000</color>
+</resources>

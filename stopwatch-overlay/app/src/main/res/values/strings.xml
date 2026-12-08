@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">悬浮秒表</string>
+    <string name="channel_name">秒表计时</string>
+    <string name="channel_desc">显示秒表计时状态</string>
+    <string name="notif_title">秒表</string>
+    <string name="notif_start">开始</string>
+    <string name="notif_pause">暂停</string>
+    <string name="notif_reset">重置</string>
+    <string name="notif_stop">退出</string>
+    <string name="btn_start">开始计时</string>
+    <string name="grant_overlay">授权悬浮窗</string>
+    <string name="grant_notif">授权通知</string>
+    <string name="hint">提示：轻点开始/暂停，双击重置，长按关闭，拖动可移动</string>
+</resources>
