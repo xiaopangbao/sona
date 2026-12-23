@@ -11,6 +11,8 @@ import socket
 import logging
 import shutil
 import tempfile
+import codecs
+import threading
 from datetime import datetime
 
 try:
@@ -50,13 +52,13 @@ def run_quiet(cmd, timeout=30, binary=False):
     except Exception:
         return (b"" if binary else "")
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QEvent
-from PySide6.QtGui import QPixmap, QImage, QIcon, QFont, QColor, QPalette, QKeyEvent, QTextCursor
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QEvent, QObject
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QFileDialog, QLineEdit, QMessageBox,
-    QFrame, QStatusBar, QProgressBar, QDialog, QListWidget,
-    QListWidgetItem, QStackedWidget, QTextEdit, QPlainTextEdit,
+    QFrame, QProgressBar, QDialog, QListWidget,
+    QListWidgetItem, QStackedWidget, QPlainTextEdit,
     QCheckBox, QComboBox, QGridLayout, QSizePolicy,
 )
 
@@ -64,6 +66,94 @@ _user32 = ctypes.windll.user32
 
 SMTO_ABORTIFHUNG = 0x0002
 SMTO_BLOCK = 0x0001
+
+
+def _setup_win32_sigs():
+    """显式声明 Win32 API 的指针宽度签名（64 位下默认 int 返回会截断句柄）。
+    避免在某些机器上 HWND/HANDLE 大于 2^31 时被截断导致异常。"""
+    try:
+        u = _user32
+        k = ctypes.windll.kernel32
+        sh = ctypes.windll.shell32
+        u.FindWindowW.restype = ctypes.c_void_p
+        u.FindWindowW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        u.GetParent.restype = ctypes.c_void_p
+        u.GetParent.argtypes = [ctypes.c_void_p]
+        u.SetParent.restype = ctypes.c_void_p
+        u.SetParent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u.IsWindow.restype = ctypes.c_bool
+        u.IsWindow.argtypes = [ctypes.c_void_p]
+        u.IsWindowVisible.restype = ctypes.c_bool
+        u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        u.IsHungAppWindow.restype = ctypes.c_bool
+        u.IsHungAppWindow.argtypes = [ctypes.c_void_p]
+        u.GetWindowLongW.restype = ctypes.c_long
+        u.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u.SetWindowLongW.restype = ctypes.c_long
+        u.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+        u.ShowWindow.restype = ctypes.c_bool
+        u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u.ShowWindowAsync.restype = ctypes.c_bool
+        u.ShowWindowAsync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u.PostMessageW.restype = ctypes.c_bool
+        u.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                   ctypes.c_size_t, ctypes.c_size_t]
+        u.GetWindowRect.restype = ctypes.c_bool
+        u.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u.GetClientRect.restype = ctypes.c_bool
+        u.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u.MoveWindow.restype = ctypes.c_bool
+        u.MoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, ctypes.c_bool]
+        u.SetWindowPos.restype = ctypes.c_bool
+        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        u.MapWindowPoints.restype = ctypes.c_int
+        u.MapWindowPoints.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_void_p, ctypes.c_uint]
+        u.SetForegroundWindow.restype = ctypes.c_bool
+        u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        u.SendMessageTimeoutW.restype = ctypes.c_size_t
+        u.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
+                                          ctypes.c_size_t, ctypes.c_uint, ctypes.c_uint,
+                                          ctypes.POINTER(ctypes.c_size_t)]
+        k.CreateJobObjectW.restype = ctypes.c_void_p
+        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        k.SetInformationJobObject.restype = ctypes.c_bool
+        k.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                              ctypes.c_void_p, ctypes.c_uint]
+        k.AssignProcessToJobObject.restype = ctypes.c_bool
+        k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k.CloseHandle.restype = ctypes.c_bool
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.GetCurrentProcess.argtypes = []
+        k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        k.Process32FirstW.restype = ctypes.c_bool
+        k.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k.Process32NextW.restype = ctypes.c_bool
+        k.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_uint]
+        k.TerminateProcess.restype = ctypes.c_bool
+        k.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        sh.ShellExecuteW.restype = ctypes.c_void_p
+        sh.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                     ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+        u.EnumWindows.restype = ctypes.c_bool
+        u.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u.GetWindowThreadProcessId.restype = ctypes.c_uint
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u.GetClassNameW.restype = ctypes.c_int
+        u.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        u.GetWindowTextW.restype = ctypes.c_int
+        u.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    except Exception:
+        pass
+
+
+_setup_win32_sigs()
 
 
 def _window_responsive(hwnd, timeout_ms=300):
@@ -111,9 +201,6 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
-RDW_INVALIDATE = 0x0001
-RDW_ALLCHILDREN = 0x0080
-RDW_UPDATENOW = 0x0100
 
 
 def _make_child(hwnd):
@@ -276,7 +363,7 @@ def adb_cmd(*args, timeout=30):
     return run_quiet([ADB, *args], timeout=timeout)
 
 
-def _kill_procs_by_name(exe_name, kill_tree=True):
+def _kill_procs_by_name(exe_name, kill_tree=True, root_pid=None):
     """用原生 ToolHelp 快照结束指定进程（及其子进程），不启动 taskkill 子进程，
     启动/关闭时几乎零耗时。失败返回 False。"""
     try:
@@ -310,16 +397,34 @@ def _kill_procs_by_name(exe_name, kill_tree=True):
         finally:
             k.CloseHandle(ctypes.c_void_p(snap))
 
-        target = exe_name.lower()
-        pids = set(pid for pid, _ppid, nm in procs if nm == target)
-        if kill_tree:
-            changed = True
-            while changed:
-                changed = False
-                for pid, ppid, _nm in procs:
-                    if ppid in pids and pid not in pids:
-                        pids.add(pid)
-                        changed = True
+        target = (exe_name or "").lower()
+        if root_pid:
+            root_pid = int(root_pid)
+            # 仅在该 PID 仍对应目标进程时才清理，避免 PID 被系统复用后误杀无关进程；
+            # 进程已退出则直接返回（其残留子进程由 Job Object(KILL_ON_CLOSE) 兜底）
+            match = [r for r in procs if r[0] == root_pid]
+            if (not match) or match[0][2] != target:
+                return False
+            anchor = {root_pid}
+            if kill_tree:
+                changed = True
+                while changed:
+                    changed = False
+                    for pid, ppid, _nm in procs:
+                        if ppid in anchor and pid not in anchor:
+                            anchor.add(pid)
+                            changed = True
+            pids = set(anchor)
+        else:
+            pids = set(pid for pid, _ppid, nm in procs if nm == target)
+            if kill_tree:
+                changed = True
+                while changed:
+                    changed = False
+                    for pid, ppid, _nm in procs:
+                        if ppid in pids and pid not in pids:
+                            pids.add(pid)
+                            changed = True
         k.OpenProcess.restype = wt.HANDLE
         k.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
         k.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
@@ -336,8 +441,11 @@ def _kill_procs_by_name(exe_name, kill_tree=True):
         return False
 
 
-def kill_scrcpy_tree():
-    """杀掉所有 scrcpy.exe 及其全部子进程（含孤儿异进程），确保其不脱离软件独立运行"""
+def kill_scrcpy_tree(pid=None):
+    """杀掉指定 scrcpy 进程及其子进程；未指定 pid 时才清理全部 scrcpy.exe。"""
+    if pid:
+        _kill_procs_by_name("scrcpy.exe", kill_tree=True, root_pid=pid)
+        return
     if _kill_procs_by_name("scrcpy.exe", kill_tree=True):
         return
     try:
@@ -354,12 +462,10 @@ def _assign_job_kill_on_close(proc):
     即使程序异常崩溃/被强杀，只要宿主进程结束，Windows 也会自动终止该进程，
     杜绝 scrcpy 变成孤儿独立弹前台的窗口。返回 job 句柄或 None。"""
     try:
-        import ctypes.wintypes as wt
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
         job = ctypes.windll.kernel32.CreateJobObjectW(None, None)
         if not job:
             return None
-        info = ctypes.c_ubyte(); info._fields_ = None
         # 构造 JOBOBJECT_EXTENDED_LIMIT_INFORMATION
         class IO_COUNTERS(ctypes.Structure):
             _fields_ = [("ReadOperationCount", ctypes.c_ulonglong),
@@ -390,10 +496,34 @@ def _assign_job_kill_on_close(proc):
         kernel32 = ctypes.windll.kernel32
         size = ctypes.sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)
         kernel32.SetInformationJobObject(job, 9, ctypes.byref(ext), size)
-        kernel32.AssignProcessToJobObject(job, ctypes.c_void_p(proc._handle if hasattr(proc, "_handle") else int(proc.pid)))
+        handle = getattr(proc, "_handle", None)
+        if handle is None:
+            handle = getattr(proc, "pid", None)
+        ok = kernel32.AssignProcessToJobObject(job, ctypes.c_void_p(int(handle)))
+        if not ok:
+            try:
+                kernel32.CloseHandle(job)
+            except Exception:
+                pass
+            return None
         return job
     except Exception:
         return None
+
+
+class _MainThreadCaller(QObject):
+    """把后台线程中的回调安全地投递回主线程执行。"""
+    call = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.call.connect(self._run)
+
+    def _run(self, fn):
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 class DeviceMonitor(QThread):
@@ -579,6 +709,7 @@ class TerminalWidget(QPlainTextEdit):
         self._row_start = -1      # 当前编辑行首个可视字符的块索引
         self._col = 0             # 当前编辑行已可视字符数
         self._ansi_buf = ""
+        self._cur_line = ""       # 本地回显模式下当前输入行（用于命令历史）
         # 本地回显去重：记录本地回显过但设备可能马上回显的字符
         self._echo_pending = ""
         # 标记本地回车已换行，设备回显 \r\n 时不再重复换行
@@ -604,6 +735,8 @@ class TerminalWidget(QPlainTextEdit):
         self._col = 0
         self._echo_pending = ""
         self._expect_echo_newline = False
+        self._cur_line = ""
+        self._ansi_buf = ""
 
     # ---------- 显示驱动 ----------
     def _append_text(self, s):
@@ -636,22 +769,40 @@ class TerminalWidget(QPlainTextEdit):
 
         while i < n:
             ch = text[i]
-            if self._ansi_buf is not None and self._ansi_buf:
-                if ch.isascii() and (ch.isalpha() or ch == "~"):
-                    self._ansi_buf = ""
-                i += 1
-                continue
+            if self._ansi_buf:
+                b = self._ansi_buf
+                if b == "\x1b":
+                    if ch == "[":
+                        self._ansi_buf = "\x1b["
+                    elif ch == "]":
+                        self._ansi_buf = "\x1b]"
+                    else:
+                        self._ansi_buf = ""
+                    i += 1
+                    continue
+                if b == "\x1b[":
+                    # CSI：以 0x40~0x7E 结尾
+                    if "@" <= ch <= "~":
+                        self._ansi_buf = ""
+                    i += 1
+                    continue
+                if b == "\x1b]":
+                    # OSC：以 BEL 或 ESC \ 结尾
+                    if ch == "\x07":
+                        self._ansi_buf = ""
+                    elif ch == "\x1b":
+                        self._ansi_buf = "\x1b]e"
+                    i += 1
+                    continue
+                if b == "\x1b]e":
+                    self._ansi_buf = "" if ch == "\\" else "\x1b]"
+                    i += 1
+                    continue
+                self._ansi_buf = ""
             if ch == "\x1b":
                 self._ansi_buf = "\x1b"
                 i += 1
                 continue
-            if self._ansi_buf == "\x1b":
-                if ch == "[":
-                    self._ansi_buf = "\x1b["
-                    i += 1
-                    continue
-                else:
-                    self._ansi_buf = ""
             if ch == "\b":
                 flush()
                 self._backspace_visible()
@@ -744,12 +895,20 @@ class TerminalWidget(QPlainTextEdit):
             if key == Qt.Key_V:
                 self._paste_from_clipboard()
                 return
-            # Ctrl+Shift+C：复制选中内容到剪贴板（终端习惯）
+            # Ctrl+Shift+C：始终复制选中内容到剪贴板（终端习惯）
             if key == Qt.Key_C and (e.modifiers() & Qt.ShiftModifier):
                 self.copy()
                 return
+            # Ctrl+C：有选中文本时复制到剪贴板（Windows 习惯，如复制日志），
+            # 没有选中时发送 0x03（中断设备当前命令）
+            if key == Qt.Key_C:
+                if self.textCursor().hasSelection():
+                    self.copy()
+                else:
+                    self._tx(send, b"\x03")
+                return
             ctrl_map = {
-                Qt.Key_C: 0x03, Qt.Key_D: 0x04, Qt.Key_Z: 0x1a,
+                Qt.Key_D: 0x04, Qt.Key_Z: 0x1a,
                 Qt.Key_A: 0x01, Qt.Key_U: 0x15, Qt.Key_W: 0x17,
                 Qt.Key_E: 0x05, Qt.Key_K: 0x0b, Qt.Key_L: 0x0c,
                 Qt.Key_X: 0x18, Qt.Key_B: 0x02, Qt.Key_F: 0x06,
@@ -763,6 +922,10 @@ class TerminalWidget(QPlainTextEdit):
                 return
         if key == Qt.Key_Backspace:
             self._tx(send, b"\x08")
+            if self._echo:
+                self._backspace_visible()
+                if self._cur_line:
+                    self._cur_line = self._cur_line[:-1]
             return
         if key == Qt.Key_Enter or key == Qt.Key_Return:
             self._tx(send, b"\r")
@@ -770,6 +933,9 @@ class TerminalWidget(QPlainTextEdit):
                 # 本地回显换行；并标记已本地换过，避免设备回显 \r\n 时再加一个空行
                 self._newline()
                 self._expect_echo_newline = True
+                if self._cur_line.strip():
+                    self.record_command(self._cur_line)
+                self._cur_line = ""
             return
         if key == Qt.Key_Tab:
             self._tx(send, b"\t")
@@ -806,6 +972,7 @@ class TerminalWidget(QPlainTextEdit):
             self._tx(send, text.encode("utf-8", errors="replace"))
             if self._echo:
                 self._append_char(text[0])
+                self._cur_line += text[0]
                 # 记录本地回显的字符，供设备回显去重（限长，避免设备不回显时无限增长）
                 self._echo_pending = (self._echo_pending + text[0])[-4096:]
             return
@@ -851,12 +1018,14 @@ class TerminalWidget(QPlainTextEdit):
                     self._tx(send, b"\r")
                 if self._echo:
                     self._row_for_echo(line)
+            self._cur_line = ""
         else:
             # 单行：直接发送（不带回车，便于继续编辑）
             self._tx(send, text.encode("utf-8", errors="replace"))
             if self._echo:
                 for ch in text:
                     self._append_char(ch)
+                self._cur_line += text
 
     def _row_for_echo(self, line):
         """本地回显模式下，把粘贴的一行动态显示"""
@@ -865,19 +1034,20 @@ class TerminalWidget(QPlainTextEdit):
         self._newline()
 
     def _hist_nav(self, step):
-        """本地历史命令导航（仅本地回显模式下有意义）"""
+        """本地历史命令导航（仅本地回显模式下有意义）。step=+1 上翻更旧，-1 下翻更新"""
         if not self._history or not self._echo:
             return
-        self._hist_i += step
-        if self._hist_i >= len(self._history):
-            self._hist_i = len(self._history) - 1
-        if self._hist_i < -1:
-            self._hist_i = -1
-        cur = self._history[self._hist_i] if self._hist_i >= 0 else ""
+        n = len(self._history)
+        if self._hist_i < 0 or self._hist_i > n:
+            self._hist_i = n
+        self._hist_i = max(0, min(n, self._hist_i - step))
+        cur = self._history[self._hist_i] if self._hist_i < n else ""
         # 覆盖当前命令行
         self._reset_current_line()
+        self._cur_line = ""
         for c in cur:
             self._append_char(c)
+            self._cur_line += c
             self._tx(self._send_cb, c.encode("utf-8", errors="replace"))
 
     def record_command(self, text):
@@ -886,6 +1056,7 @@ class TerminalWidget(QPlainTextEdit):
             self._history.append(text)
             if len(self._history) > 500:
                 del self._history[:-500]
+        self._hist_i = -1
 
 
 class SerialReader(QThread):
@@ -899,6 +1070,7 @@ class SerialReader(QThread):
         self._baud = baud
         self._ser = None
         self._running = False
+        self._lock = threading.Lock()
 
     def open_port(self):
         try:
@@ -915,18 +1087,20 @@ class SerialReader(QThread):
             return False
 
     def write(self, data):
-        if self._ser and self._ser.is_open:
-            try:
-                self._ser.write(data)
-            except Exception:
-                pass
+        with self._lock:
+            if self._ser and self._ser.is_open:
+                try:
+                    self._ser.write(data)
+                except Exception:
+                    pass
 
     def close_port(self):
         self._running = False
-        try:
-            self._ser.close()
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                self._ser.close()
+            except Exception:
+                pass
 
     def run(self):
         # 读最多 4096 字节；串口已设 timeout=0.1，空闲时 read 阻塞到超时即返回,
@@ -977,8 +1151,15 @@ class UbootSender(QThread):
             self.finished_msg.emit("已手动停止进入 uboot 模式")
 
 
-def _local_ipv4_list():
-    """返回本机可用 IPv4 地址（用于选择 TFTP 监听地址）"""
+_ipv4_cache = {"ts": 0.0, "ips": []}
+
+
+def _local_ipv4_list(force=False):
+    """返回本机可用 IPv4 地址（用于选择 TFTP 监听地址）。
+    带短 TTL 缓存，避免频繁 getaddrinfo 阻塞界面。"""
+    now = time.time()
+    if not force and _ipv4_cache["ips"] and (now - _ipv4_cache["ts"]) < 5.0:
+        return list(_ipv4_cache["ips"])
     ips = []
     try:
         host = socket.gethostname()
@@ -998,6 +1179,8 @@ def _local_ipv4_list():
             ips.insert(0, ip)
     except Exception:
         pass
+    _ipv4_cache["ts"] = now
+    _ipv4_cache["ips"] = list(ips)
     return ips
 
 
@@ -1141,7 +1324,7 @@ class TftpServerThread(QThread):
                     pass
             self.sig_status.emit(True, "TFTP 已监听 %s:%d" % (self.listen_ip or "0.0.0.0", self.port))
             self._server.listen(listenip=self.listen_ip or "",
-                                listenport=self.port, timeout=1.0)
+                                listenport=self.port, timeout=0.2)
         except OSError as e:
             self.sig_status.emit(False, "TFTP 启动失败（端口可能被占用）: %s" % e)
         except Exception as e:
@@ -1299,7 +1482,7 @@ class ScrcpyEmbed:
 
     def embed_into(self, parent_widget):
         """把 scrcpy 窗口 SetParent 进 parent, 并铺满其客户区"""
-        if not self.hwnd or not _window_responsive(self.hwnd, 300):
+        if not self.hwnd or _window_hung(self.hwnd) or not _window_responsive(self.hwnd, 200):
             return
         parent_hwnd = int(parent_widget.winId())
         _make_child(self.hwnd)
@@ -1315,7 +1498,7 @@ class ScrcpyEmbed:
         画面不一致”。这里先算出符合画面比例的最大矩形并居中放置，使 scrcpy 的
         客户区与视频画面完全一致，周围多出来的区域由容器深色背景自然填充。
         """
-        if not self.hwnd or not _window_responsive(self.hwnd, 300):
+        if not self.hwnd or _window_hung(self.hwnd) or not _window_responsive(self.hwnd, 200):
             return None
         parent_hwnd = int(parent_widget.winId())
         r = ctypes.wintypes.RECT()
@@ -1368,42 +1551,48 @@ class ScrcpyEmbed:
     def graceful_shutdown(self, timeout=4.0):
         """优雅关闭 scrcpy：先发 WM_CLOSE 让其正常退出（这样录像文件能正确收尾），
         超时再强制结束。随后清理 Job 与状态。"""
-        if self.hwnd:
+        proc = self.proc
+        hwnd = self.hwnd
+        job = self._job
+        pid = proc.pid if proc is not None else None
+        if hwnd:
             try:
-                _user32.PostMessageW(ctypes.c_void_p(self.hwnd), 0x0010, 0, 0)  # WM_CLOSE
+                _user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)  # WM_CLOSE
             except Exception:
                 pass
-        if self.proc and self.proc.poll() is None:
+        if proc and proc.poll() is None:
             try:
-                self.proc.wait(timeout=timeout)
+                proc.wait(timeout=timeout)
             except Exception:
                 try:
-                    self.proc.terminate()
+                    proc.terminate()
                 except Exception:
                     pass
                 try:
-                    self.proc.wait(timeout=2)
+                    proc.wait(timeout=2)
                 except Exception:
                     pass
-        # 兜底：杀掉所有残留 scrcpy 及其子进程（含孤儿）
-        kill_scrcpy_tree()
-        if self._job:
+        # 兜底：只清理本实例启动的 scrcpy 及其子进程，避免误杀用户自己开的 scrcpy
+        if pid:
+            kill_scrcpy_tree(pid)
+        if job:
             try:
-                ctypes.windll.kernel32.CloseHandle(self._job)
+                ctypes.windll.kernel32.CloseHandle(job)
             except Exception:
                 pass
-            self._job = None
-        self.proc = None
-        self.hwnd = None
-        self.found = False
+            if self._job is job:
+                self._job = None
+        # 只在状态仍是本次要关闭的对象时清空，避免误清后台关闭期间新启动的实例
+        if self.proc is proc:
+            self.proc = None
+        if self.hwnd == hwnd:
+            self.hwnd = None
+            self.found = False
 
     def stop(self):
         # 优雅关闭以让录屏文件收尾，再等文件句柄释放
         self.graceful_shutdown(timeout=4.0)
-        time.sleep(0.8)
-        self.proc = None
-        self.hwnd = None
-        self.found = False
+        time.sleep(0.2)
 
 
 class ToolEmbed:
@@ -1461,7 +1650,7 @@ class ToolEmbed:
         self.proc = None
         self.hwnd = None
 
-    def top_windows(self, resp_timeout=120):
+    def top_windows(self, resp_timeout=0):
         """枚举该工具进程当前所有顶层窗口（仅保留能响应消息的），
         返回 [(hwnd, is_flutter, title_match, visible, has_title, area, title)]。
         resp_timeout<=0 时用非阻塞的 IsHungAppWindow 快筛，避免高频轮询阻塞界面。"""
@@ -1636,31 +1825,37 @@ class ToolEmbed:
                 pass
 
     def stop(self):
-        if self.hwnd:
+        proc = self.proc
+        hwnd = self.hwnd
+        job = self._job
+        if hwnd:
             try:
-                _user32.PostMessageW(ctypes.c_void_p(self.hwnd), 0x0010, 0, 0)
+                _user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)
             except Exception:
                 pass
-        if self.proc and self.proc.poll() is None:
+        if proc and proc.poll() is None:
             try:
-                self.proc.wait(timeout=3.0)
+                proc.wait(timeout=3.0)
             except Exception:
                 try:
-                    self.proc.terminate()
+                    proc.terminate()
                 except Exception:
                     pass
                 try:
-                    self.proc.wait(timeout=2)
+                    proc.wait(timeout=2)
                 except Exception:
                     pass
-        if self._job:
+        if job:
             try:
-                ctypes.windll.kernel32.CloseHandle(self._job)
+                ctypes.windll.kernel32.CloseHandle(job)
             except Exception:
                 pass
-            self._job = None
-        self.proc = None
-        self.hwnd = None
+            if self._job is job:
+                self._job = None
+        if self.proc is proc:
+            self.proc = None
+        if self.hwnd == hwnd:
+            self.hwnd = None
 
 
 class DevicePathDialog(QDialog):
@@ -1728,11 +1923,11 @@ class DevicePathDialog(QDialog):
             raw = line
             if " -> " in raw:
                 raw = raw.split(" -> ", 1)[0]  # 去掉软链接目标
-            parts = raw.split()
+            parts = raw.split(None, 7)
             if len(parts) < 8 or not parts[0].startswith(("d", "l", "-")):
                 continue
             perms = parts[0]
-            name = parts[-1].strip()
+            name = parts[7].strip()  # 保留带空格的文件名
             if name in (".", "..") or "/" in name:
                 continue
             if perms.startswith(("d", "l")):
@@ -1773,7 +1968,8 @@ class DevicePathDialog(QDialog):
         name = item.data(0x0100)
         is_dir = item.data(0x0101)
         if is_dir:
-            self._cwd = self._normalize(self._cwd) + "/" + name
+            base = self._normalize(self._cwd)
+            self._cwd = self._normalize((base.rstrip("/") + "/" + name) or "/")
             self._refresh()
         else:
             self.accept()
@@ -1787,7 +1983,8 @@ class DevicePathDialog(QDialog):
     def current_path(self):
         item = self.list.currentItem()
         if item is not None and not item.data(0x0101):
-            return self._normalize(self._cwd) + "/" + item.data(0x0100)
+            base = self._normalize(self._cwd)
+            return (base.rstrip("/") + "/" + item.data(0x0100)) or "/"
         return self._normalize(self._cwd)
 
 
@@ -1925,16 +2122,17 @@ class MainWindow(QMainWindow):
         self._decode_resize_pending = False
         self._decode_embedded = False
         self._decode_need_jiggle = False
+        self._decode_user_stopped = False
+        # 后台线程回主线程调用器
+        self._defer = _MainThreadCaller(self)
+        # 串口解码：按编码保持增量解码器，避免多字节中文跨分块被截断乱码
+        self._dec_decoder = None
+        self._dec_dec_key = None
         # 配置网路的记忆值（serverip / ipaddr / gatewayip），从本地文件加载，重启后保留；
         # 必须在 _build_ui() 之前加载，TFTP 页才能据此预选监听地址
         self._net_config = self._load_net_config()
-        # 运行日志下载的默认命令（可在弹窗修改并记忆）
-        self._log_print_cmds = [
-            "cd /mnt/mmc01",
-            "ifconfig eth0 10.18.139.250 netmask 255.255.255.0",
-            "tar -cvf log.tar *.log",
-            "tftp -pl log.tar 10.18.139.29",
-        ]
+        # 运行日志下载命令（可在弹窗修改并记忆）
+        self._log_print_cmds = self._load_log_cmds()
         self._build_ui()
         # 构建完界面后再按屏幕可用区域设定窗口大小（此时 minimumSizeHint 才准确）
         self._init_window_size()
@@ -1958,12 +2156,15 @@ class MainWindow(QMainWindow):
         # 欧盟法案交互式认证状态
         self._eu_step = 0
         self._eu_buf = ""
-        self._eu_timer = None
+        self._eu_pending_line = None
         self._eu_delay_timer = None
         self._eu_cancel_timer = None
         # TFTP 服务器状态
         self._tftp = None
-        self._tftp_fw_checked = False
+        self._tftp_fw_checked_ports = set()
+        # scrcpy 启动失败退避
+        self._preview_next_start = 0.0
+        self._preview_fail_count = 0
         # 定时检查 scrcpy 窗口并同步尺寸
         self._embed_timer = QTimer(self)
         self._embed_timer.timeout.connect(self._tick_embed)
@@ -2034,7 +2235,8 @@ class MainWindow(QMainWindow):
         port = (saved or {}).get("port")
         baud = (saved or {}).get("baud")
         items = [self.comb_port.itemText(i) for i in range(self.comb_port.count())]
-        if port and port in items:
+        real_count = getattr(self, "_serial_real_count", 0)
+        if port and real_count > 0 and port in items:
             if baud:
                 self.comb_baud.setCurrentText(str(baud))
             self.comb_port.setCurrentText(port)
@@ -2245,6 +2447,7 @@ class MainWindow(QMainWindow):
         self.comb_encoding.setCurrentText("GBK")
         self.comb_encoding.setMinimumWidth(64)
         self.comb_encoding.setStyleSheet(self.comb_port.styleSheet())
+        self.comb_encoding.currentTextChanged.connect(self._reset_decoder)
         top_lay.addWidget(self.comb_encoding)
 
         self.btn_serial_open = QPushButton("打开串口")
@@ -2433,6 +2636,36 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _log_cmds_path(self):
+        return os.path.join(os.path.expanduser("~"), ".device_console_logcmds.json")
+
+    def _load_log_cmds(self):
+        default = [
+            "cd /mnt/mmc01",
+            "ifconfig eth0 10.18.139.250 netmask 255.255.255.0",
+            "tar -cvf log.tar *.log",
+            "tftp -pl log.tar 10.18.139.29",
+        ]
+        try:
+            import json
+            with open(self._log_cmds_path(), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, list):
+                out = [str(x) for x in d if str(x).strip()]
+                if out:
+                    return out
+        except Exception:
+            pass
+        return default
+
+    def _save_log_cmds(self, cmds):
+        try:
+            import json
+            with open(self._log_cmds_path(), "w", encoding="utf-8") as f:
+                json.dump([str(x) for x in cmds], f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
     def _run_log_print_cmds(self):
         """运行日志下载：先弹窗确认/修改命令（同配置网络），再依次下发到串口"""
         if not getattr(self, "_serial", None):
@@ -2453,6 +2686,7 @@ class MainWindow(QMainWindow):
                 return  # 用户取消
             cmds = new_cmds
             self._log_print_cmds = new_cmds  # 记忆修改后的值
+            self._save_log_cmds(new_cmds)
         cmds = [c.strip() for c in cmds if c.strip()]
         if not cmds:
             QMessageBox.warning(self, "提示", "没有可执行的命令")
@@ -2464,11 +2698,17 @@ class MainWindow(QMainWindow):
             if rec_ip:
                 fixed = []
                 for c in cmds:
-                    if c.lower().startswith("tftp") and rec_ip not in c:
+                    if c.lower().startswith("tftp"):
                         toks = c.split()
                         if toks and toks[-1] not in locals_:
-                            toks[-1] = rec_ip
-                            c = " ".join(toks)
+                            try:
+                                ipaddress.ip_address(toks[-1])
+                                is_ip = True
+                            except Exception:
+                                is_ip = False
+                            if is_ip:
+                                toks[-1] = rec_ip
+                                c = " ".join(toks)
                     fixed.append(c)
                 cmds = fixed
         except Exception:
@@ -2923,6 +3163,20 @@ class MainWindow(QMainWindow):
         ts = datetime.now().strftime("%H:%M:%S")
         self.tftp_log.appendPlainText("[%s] %-5s %s" % (ts, level, msg))
 
+    def _tftp_sender_is_current(self):
+        try:
+            snd = self.sender()
+        except Exception:
+            snd = None
+        if snd is not None and snd is not self._tftp:
+            return False
+        return True
+
+    def _tftp_on_log(self, level, msg):
+        if not self._tftp_sender_is_current():
+            return
+        self._tftp_append(level, msg)
+
     def _tftp_browse_dl(self):
         d = QFileDialog.getExistingDirectory(self, "选择下载目录(设备从PC拉取)",
                                              self.tftp_dl_dir.text().strip())
@@ -2955,6 +3209,7 @@ class MainWindow(QMainWindow):
                 'protocol=UDP localport=%d' % (name, port))
         try:
             ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", "netsh", args, None, 0)
+            ret = int(ret or 0)
             if ret <= 32:
                 return False
         except Exception:
@@ -3075,8 +3330,11 @@ class MainWindow(QMainWindow):
         if old_tftp is not None:
             try:
                 old_tftp.stop()
-                old_tftp.wait(500)
-                old_tftp.deleteLater()
+                old_tftp.wait(800)
+                if old_tftp.isRunning():
+                    old_tftp.finished.connect(old_tftp.deleteLater)
+                else:
+                    old_tftp.deleteLater()
             except Exception:
                 pass
             self._tftp = None
@@ -3105,26 +3363,35 @@ class MainWindow(QMainWindow):
                     ip = ""
             except Exception:
                 pass
-        if not self._tftp_fw_checked:
-            # 失败后 60 秒内不再重复弹 UAC，避免每次启动反复打扰
+        if port not in self._tftp_fw_checked_ports:
+            # 同一端口失败后 60 秒内不再重复弹 UAC，避免每次启动反复打扰
             now = time.time()
-            if now - getattr(self, "_tftp_fw_attempted_at", 0.0) > 60.0:
-                self._tftp_fw_attempted_at = now
+            attempted = getattr(self, "_tftp_fw_attempted", None)
+            if attempted is None:
+                attempted = {}
+                self._tftp_fw_attempted = attempted
+            if now - attempted.get(port, 0.0) > 60.0:
+                attempted[port] = now
 
                 def _fw_bg(p=port):
-                    if self._tftp_ensure_firewall(p):
-                        self._tftp_fw_checked = True
-                    else:
-                        try:
-                            self._tftp_append(
-                                "WARN",
-                                "未能自动放行防火墙；如设备拉取/上传失败，请手动允许 UDP %d 入站" % p)
-                        except Exception:
-                            pass
+                    ok = self._tftp_ensure_firewall(p)
+                    def _apply():
+                        if ok:
+                            self._tftp_fw_checked_ports.add(p)
+                        else:
+                            try:
+                                self._tftp_append(
+                                    "WARN",
+                                    "未能自动放行防火墙；如设备拉取/上传失败，请手动允许 UDP %d 入站" % p)
+                            except Exception:
+                                pass
+                    try:
+                        self._defer.call.emit(_apply)
+                    except Exception:
+                        pass
 
                 self._tftp_append("INFO",
                                   "首次启动将请求防火墙放行 UDP %d（如弹出 UAC 请点“是”）" % port)
-                import threading
                 threading.Thread(target=_fw_bg, daemon=True).start()
         # 推荐/纠正 serverip：设备端必须把 serverip 指向本机在设备同网段的 IP
         rec = self._ensure_serverip_recommended()
@@ -3133,7 +3400,7 @@ class MainWindow(QMainWindow):
                                       "可用“配置网路”一键下发）" % rec)
         self._tftp = TftpServerThread(dl, ul, ip, port, self)
         self._tftp.sig_status.connect(self._tftp_on_status)
-        self._tftp.sig_log.connect(lambda lv, m: self._tftp_append(lv, m))
+        self._tftp.sig_log.connect(self._tftp_on_log)
         self._tftp.sig_progress.connect(self._tftp_on_progress)
         self.tftp_btn_start.setEnabled(False)
         self.tftp_btn_stop.setEnabled(True)
@@ -3147,11 +3414,11 @@ class MainWindow(QMainWindow):
             self.tftp_status.setText("正在停止...")
             try:
                 t.stop()
-                t.wait(3000)
-            except Exception:
-                pass
-            try:
-                t.deleteLater()
+                t.wait(800)
+                if t.isRunning():
+                    t.finished.connect(t.deleteLater)
+                else:
+                    t.deleteLater()
             except Exception:
                 pass
             self._tftp = None
@@ -3163,6 +3430,8 @@ class MainWindow(QMainWindow):
         self.tftp_status.setStyleSheet("color:#f38ba8;")
 
     def _tftp_on_status(self, running, msg):
+        if not self._tftp_sender_is_current():
+            return
         self._tftp_append("INFO" if running else "WARN", msg)
         if running:
             self.tftp_status.setText("● 运行中")
@@ -3179,6 +3448,8 @@ class MainWindow(QMainWindow):
             self.tftp_progress.setValue(0)
 
     def _tftp_on_progress(self, name, done, total):
+        if not self._tftp_sender_is_current():
+            return
         if total and total > 0:
             self.tftp_progress.setRange(0, 100)
             self.tftp_progress.setValue(min(100, int(done * 100 / total)))
@@ -3327,6 +3598,8 @@ class MainWindow(QMainWindow):
                                     "未找到 mars_xlog_decoder_gui.exe，请点『浏览』选择")
             return
         self._save_decode_exe(exe)
+        if not preload:
+            self._decode_user_stopped = False
         ok, msg = self._decoder.start(exe, hidden=bool(preload))
         if not ok:
             if not preload:
@@ -3358,6 +3631,7 @@ class MainWindow(QMainWindow):
             if self._decode_timer:
                 self._decode_timer.stop()
             self._decoder.cleanup_dead()
+            self.decode_placeholder.show()
             self.decode_status.setText("未启动")
             self.decode_status.setStyleSheet("color:#f38ba8;")
             self.btn_decode_start.setEnabled(True)
@@ -3367,7 +3641,7 @@ class MainWindow(QMainWindow):
         if not self._decoder.hwnd:
             self._decoder.find_window()
         if self._decoder.hwnd:
-            if not _window_responsive(self._decoder.hwnd, 200):
+            if _window_hung(self._decoder.hwnd):
                 return
             try:
                 cur_parent = int(_user32.GetParent(ctypes.c_void_p(self._decoder.hwnd)) or 0)
@@ -3399,7 +3673,7 @@ class MainWindow(QMainWindow):
             self._decode_resize_pending = False
             dec = getattr(self, "_decoder", None)
             if dec is not None and dec.hwnd and self.stack.currentIndex() == 3:
-                if not _window_responsive(dec.hwnd, 200):
+                if _window_hung(dec.hwnd):
                     return
                 try:
                     dec.resize_to(self.decode_container)
@@ -3413,17 +3687,47 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, _do)
 
     def _decode_stop(self):
+        self._decode_user_stopped = True
         if self._decode_timer:
             self._decode_timer.stop()
-        self._decoder.stop()
+
+        def _finish():
+            self._decode_embedded = False
+            self._decode_resize_pending = False
+            self._decode_need_jiggle = False
+            self.decode_placeholder.show()
+            self.btn_decode_start.setEnabled(True)
+            self.btn_decode_stop.setEnabled(False)
+            self.decode_status.setText("未启动")
+            self.decode_status.setStyleSheet("color:#f38ba8;")
+
         self._decode_embedded = False
         self._decode_resize_pending = False
         self._decode_need_jiggle = False
         self.decode_placeholder.show()
-        self.btn_decode_start.setEnabled(True)
+        self.btn_decode_start.setEnabled(False)
         self.btn_decode_stop.setEnabled(False)
-        self.decode_status.setText("未启动")
-        self.decode_status.setStyleSheet("color:#f38ba8;")
+        self.decode_status.setText("正在停止...")
+        dec = self._decoder
+        if dec is None or not dec.is_alive():
+            if dec is not None:
+                dec.cleanup_dead()
+            _finish()
+            return
+        # 通知窗口关闭，等待/强杀放到后台线程，避免界面卡顿
+        dec.request_close()
+
+        def _bg():
+            try:
+                dec.stop()
+            except Exception:
+                pass
+            try:
+                self._defer.call.emit(_finish)
+            except Exception:
+                _finish()
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _switch_page(self, idx):
         # 切离预览页时若处于全屏，先退出全屏
@@ -3453,7 +3757,9 @@ class MainWindow(QMainWindow):
         if idx == 3 and getattr(self, "_decoder", None) and self._decoder.hwnd:
             # 延迟到事件循环下一轮再同步尺寸（尺寸未变时为 no-op）
             self._schedule_decode_resize()
-        if idx == 3 and getattr(self, "_decoder", None) and not self._decoder.is_alive():
+        if (idx == 3 and getattr(self, "_decoder", None)
+                and not self._decoder.is_alive()
+                and not getattr(self, "_decode_user_stopped", False)):
             # 首次进入解析页才启动（隐藏启动后立即嵌入），避免启动阶段后台拉重进程
             self._decode_preload()
 
@@ -3478,6 +3784,8 @@ class MainWindow(QMainWindow):
         ok = reader.open_port()
         if ok:
             self._serial = reader
+            self._dec_decoder = None
+            self._dec_dec_key = None
             self.btn_serial_open.setEnabled(False)
             self.btn_serial_close.setEnabled(True)
         else:
@@ -3499,6 +3807,36 @@ class MainWindow(QMainWindow):
                 reader.deleteLater()
             except Exception:
                 pass
+        # 串口关闭时复位依赖串口的交互状态，避免残留状态卡死或误操作
+        try:
+            if self._uboot_sender is not None:
+                self._uboot_sender.stop()
+            self._uboot_sender = None
+            self.btn_uboot.setEnabled(True)
+            try:
+                self.btn_uboot.setText("进入 uboot 模式")
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            self._eu_step = 0
+            self._eu_buf = ""
+            self._eu_pending_line = None
+            if self._eu_delay_timer:
+                self._eu_delay_timer.stop()
+            if self._eu_cancel_timer:
+                self._eu_cancel_timer.stop()
+        except Exception:
+            pass
+        try:
+            self._debug_capture = False
+            if self._debug_timer:
+                self._debug_timer.stop()
+        except Exception:
+            pass
+        self._dec_decoder = None
+        self._dec_dec_key = None
         self.btn_serial_open.setEnabled(True)
         self.btn_serial_close.setEnabled(False)
         self.lbl_serial_status.setText("已断开")
@@ -3520,6 +3858,10 @@ class MainWindow(QMainWindow):
             self.btn_serial_close.setEnabled(False)
             QMessageBox.warning(self, "串口打开失败", msg)
 
+    def _reset_decoder(self, *_args):
+        self._dec_decoder = None
+        self._dec_dec_key = None
+
     def _get_encoding(self):
         enc = self.comb_encoding.currentText()
         if enc == "HEX":
@@ -3533,8 +3875,13 @@ class MainWindow(QMainWindow):
     def _decode(self, data):
         enc, dec = self._get_encoding()
         if enc == "HEX":
+            self._dec_decoder = None
+            self._dec_dec_key = None
             return None, " ".join("%02X" % b for b in data)
-        return enc, data.decode(enc, errors=dec)
+        if self._dec_decoder is None or self._dec_dec_key != enc:
+            self._dec_decoder = codecs.getincrementaldecoder(enc)("replace")
+            self._dec_dec_key = enc
+        return enc, self._dec_decoder.decode(data)
 
     def _on_serial_data(self, data):
         enc, text = self._decode(data)
@@ -3576,8 +3923,6 @@ class MainWindow(QMainWindow):
         self._eu_pending_line = None
         if self._eu_delay_timer:
             self._eu_delay_timer.stop()
-        if self._eu_timer:
-            self._eu_timer.stop()
         # ttyAuth 不带回车
         self._serial_raw_write(b"ttyAuth")
         self._status.showMessage("欧盟法案：已发送 ttyAuth，等待 User...")
@@ -3635,8 +3980,6 @@ class MainWindow(QMainWindow):
         self._eu_step = 0
         self._eu_buf = ""
         self._eu_pending_line = None
-        if self._eu_timer:
-            self._eu_timer.stop()
         if self._eu_delay_timer:
             self._eu_delay_timer.stop()
         if self._eu_cancel_timer:
@@ -3651,8 +3994,6 @@ class MainWindow(QMainWindow):
         self._eu_pending_line = None
         if self._eu_delay_timer:
             self._eu_delay_timer.stop()
-        if self._eu_timer:
-            self._eu_timer.stop()
         self._status.showMessage("欧盟法案：认证超时，已自动终止")
 
     def _config_network(self):
@@ -3683,8 +4024,6 @@ class MainWindow(QMainWindow):
             if new_cfg is None:
                 return  # 用户取消
             cfg = new_cfg
-            self._net_config = new_cfg  # 记忆修改后的值
-            self._save_net_config()
         # 按最终值发送（先校验 IPv4 格式，防止非法字符经串口注入 uboot 命令）
         for key, val in cfg.items():
             try:
@@ -3692,6 +4031,9 @@ class MainWindow(QMainWindow):
             except ValueError:
                 QMessageBox.warning(self, "提示", "%s 不是合法的 IPv4 地址：%r" % (key, val))
                 return
+        if ret == QMessageBox.Yes:
+            self._net_config = dict(cfg)  # 校验通过后再记忆修改后的值
+            self._save_net_config()
         # serverip 必须是本机任一网卡 IP，否则设备永远连不上 TFTP
         try:
             if str(cfg.get("serverip", "")).strip() not in set(_local_ipv4_list()):
@@ -3990,6 +4332,14 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 st.setText("发送失败：%s" % e)
                 st.setStyleSheet("color:#f38ba8; font-size:12px;")
+                return
+            # 发送成功后自动关闭窗口
+            pending.stop()
+            try:
+                self._status.showMessage("debug 内容已发送到串口")
+            except Exception:
+                pass
+            dlg.accept()
 
         def on_copy():
             QApplication.clipboard().setText(content)
@@ -4017,10 +4367,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "请先打开串口")
             return
         if self._uboot_sender is not None and self._uboot_sender.isRunning():
-            QMessageBox.warning(self, "提示", "已在执行进入 uboot 模式")
+            # 再次点击即取消正在进行的流程
+            self._stop_uboot()
             return
         self._uboot_buf = b""   # 清空检测缓冲
-        self.btn_uboot.setEnabled(False)
+        self.btn_uboot.setText("停止进入 uboot")
         self._status.showMessage("正在进入 uboot 模式...")
         self._uboot_sender = UbootSender(self._serial_raw_write, self._uboot_buf_contains_target, self)
         self._uboot_sender.finished_msg.connect(self._on_uboot_done)
@@ -4029,13 +4380,24 @@ class MainWindow(QMainWindow):
         self._uboot_sender.start()
 
     def _stop_uboot(self):
-        if self._uboot_sender is not None:
-            self._uboot_sender.stop()
+        s = self._uboot_sender
+        if s is not None:
+            try:
+                s.stop()
+            except Exception:
+                pass
+            if s.isRunning():
+                self._status.showMessage("正在停止进入 uboot 模式...")
+                return
         self._on_uboot_done("已手动停止")
 
     def _on_uboot_done(self, msg):
         self._uboot_sender = None
         self.btn_uboot.setEnabled(True)
+        try:
+            self.btn_uboot.setText("进入 uboot 模式")
+        except Exception:
+            pass
         self.log_view.insertPlainText("\n-- [" + msg + "] --\n")
         self._status.showMessage(msg)
 
@@ -4101,12 +4463,27 @@ class MainWindow(QMainWindow):
         if not self._connected or self._busy_state:
             return
         if not self._scrcpy.is_alive():
-            self._scrcpy.start()
+            now = time.time()
+            if now < getattr(self, "_preview_next_start", 0.0):
+                return
+            prev_ts = getattr(self, "_preview_start_ts", 0.0)
+            if prev_ts and (now - prev_ts) < 5.0:
+                self._preview_fail_count = getattr(self, "_preview_fail_count", 0) + 1
+            else:
+                self._preview_fail_count = 0
+            self._preview_start_ts = now
+            ok, msg = self._scrcpy.start()
+            if not ok:
+                self._preview_fail_count += 1
+            if self._preview_fail_count > 0:
+                delay = min(30.0, 2.0 ** min(self._preview_fail_count, 4))
+                self._preview_next_start = now + delay
             return
+        self._preview_fail_count = 0
         if not self._scrcpy.found:
             self._scrcpy.find_window()
         if self._scrcpy.hwnd:
-            if not _window_responsive(self._scrcpy.hwnd, 200):
+            if _window_hung(self._scrcpy.hwnd):
                 return
             if not self._scrcpy._aspect_ready:
                 self._scrcpy._capture_aspect()
@@ -4128,6 +4505,9 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         if not self._scrcpy.proc:
+            # 设备重新连接/主动启动预览时清零退避，保证能立刻拉起
+            self._preview_fail_count = 0
+            self._preview_next_start = 0.0
             ok, msg = self._scrcpy.start()
             if not ok:
                 self._status.showMessage(f"启动预览失败: {msg}")
@@ -4138,9 +4518,29 @@ class MainWindow(QMainWindow):
             self._stop_recording(silent=True)
         if getattr(self, "_fullscreen_win", None) is not None:
             self._exit_preview_fullscreen()
-        self._scrcpy.stop()
         self._embedded_once = False
         self.preview_placeholder.show()
+        sc = self._scrcpy
+        if sc is None:
+            return
+        # 通知窗口关闭，真正的等待/兜底清理放到后台线程，避免卡住界面
+        if sc.hwnd:
+            try:
+                _user32.PostMessageW(ctypes.c_void_p(sc.hwnd), 0x0010, 0, 0)
+            except Exception:
+                pass
+        self._preview_next_start = time.time() + 1.0
+        if sc.proc is None and not sc.hwnd:
+            sc.stop()
+            return
+
+        def _bg_stop():
+            try:
+                sc.stop()
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_stop, daemon=True).start()
 
     # ---------- 录屏 ----------
     def _update_record_ui(self, recording, path=None):
@@ -4179,13 +4579,23 @@ class MainWindow(QMainWindow):
         except Exception:
             return 0
 
-    def _cleanup_recorder(self):
-        if getattr(self, "_recorder_job", None):
+    def _cleanup_recorder(self, only_proc=None, job=None):
+        if only_proc is not None and self._recorder_proc is not only_proc:
+            # 状态已被新一次录屏占用：只关闭旧 Job 句柄，不动新录屏状态
+            if job is not None:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(job)
+                except Exception:
+                    pass
+            return
+        j = job if job is not None else getattr(self, "_recorder_job", None)
+        if j:
             try:
-                ctypes.windll.kernel32.CloseHandle(self._recorder_job)
+                ctypes.windll.kernel32.CloseHandle(j)
             except Exception:
                 pass
-            self._recorder_job = None
+            if self._recorder_job is j:
+                self._recorder_job = None
         self._recorder_proc = None
         self._recorder_title = None
 
@@ -4233,7 +4643,7 @@ class MainWindow(QMainWindow):
             return
         if proc.poll() is not None:
             path = self._record_path
-            self._cleanup_recorder()
+            self._cleanup_recorder(only_proc=proc, job=getattr(self, "_recorder_job", None))
             self._update_record_ui(False)
             QMessageBox.warning(
                 self, "录屏失败",
@@ -4242,28 +4652,13 @@ class MainWindow(QMainWindow):
     def _stop_recording(self, silent=False):
         path = self._record_path
         proc = getattr(self, "_recorder_proc", None)
-        if proc is not None:
-            h = self._recorder_hwnd()
-            if h:
-                try:
-                    _user32.PostMessageW(ctypes.c_void_p(h), 0x0010, 0, 0)  # WM_CLOSE 优雅收尾
-                except Exception:
-                    pass
-            try:
-                proc.wait(timeout=6.0)
-            except Exception:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
-        self._cleanup_recorder()
+        job = getattr(self, "_recorder_job", None)
         self._record_path = None
         self._update_record_ui(False)
-        if not silent:
+
+        def _notify():
+            if silent:
+                return
             try:
                 QMessageBox.information(self, "录屏已停止", "已保存：\n%s" % (path or ""))
             except Exception:
@@ -4272,6 +4667,41 @@ class MainWindow(QMainWindow):
                 self._status.showMessage("录屏已保存：%s" % (path or ""))
             except Exception:
                 pass
+
+        if proc is not None:
+            h = self._recorder_hwnd()
+            if h:
+                try:
+                    _user32.PostMessageW(ctypes.c_void_p(h), 0x0010, 0, 0)  # WM_CLOSE 优雅收尾
+                except Exception:
+                    pass
+
+            def _bg():
+                try:
+                    proc.wait(timeout=6.0)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+
+                def _finish():
+                    self._cleanup_recorder(only_proc=proc, job=job)
+                    _notify()
+
+                try:
+                    self._defer.call.emit(_finish)
+                except Exception:
+                    _finish()
+
+            threading.Thread(target=_bg, daemon=True).start()
+        else:
+            self._cleanup_recorder()
+            _notify()
 
     # ---------- 全屏预览 ----------
     def _enter_preview_fullscreen(self):
@@ -4325,6 +4755,8 @@ class MainWindow(QMainWindow):
 
     # ---------- slots ----------
     def _on_status(self, connected):
+        if getattr(self, "_closing", False):
+            return
         self._connected = connected
         if connected:
             self.status_label.setText("● 已连接")
@@ -4375,6 +4807,20 @@ class MainWindow(QMainWindow):
             return
         # 标记正在关闭，屏蔽迟到/残留的 status 信号再次拉起 scrcpy
         self._closing = True
+        # 记录本程序启动的 scrcpy/录屏进程 PID，退出时只清理它们，避免误杀用户自己的 scrcpy
+        kill_pids = []
+        try:
+            sc0 = getattr(self, "_scrcpy", None)
+            if sc0 is not None and sc0.proc is not None:
+                kill_pids.append(sc0.proc.pid)
+        except Exception:
+            pass
+        try:
+            rp0 = getattr(self, "_recorder_proc", None)
+            if rp0 is not None:
+                kill_pids.append(rp0.pid)
+        except Exception:
+            pass
         # 立刻隐藏主窗口：用户点关闭后窗口立即消失，后续收尾全部快速/非阻塞
         try:
             self.hide()
@@ -4438,12 +4884,19 @@ class MainWindow(QMainWindow):
             self._monitor.terminate()
         except Exception:
             pass
-        # 后台立即终止 scrcpy 及其全部子进程（含孤儿进程）——不阻塞主线程
+        # 后台立即终止本程序启动的 scrcpy 及其子进程——不阻塞主线程
         try:
             import threading
-            threading.Thread(target=kill_scrcpy_tree, daemon=True).start()
+            if kill_pids:
+                threading.Thread(
+                    target=lambda ps=list(kill_pids): [kill_scrcpy_tree(p) for p in ps],
+                    daemon=True).start()
         except Exception:
-            kill_scrcpy_tree()
+            for p in kill_pids:
+                try:
+                    kill_scrcpy_tree(p)
+                except Exception:
+                    pass
         # 关闭串口后台线程
         try:
             self._serial_close()
@@ -4494,7 +4947,7 @@ class MainWindow(QMainWindow):
         self._busy_on = None
 
     def on_install(self):
-        if not DeviceManager.connected():
+        if not self._connected:
             QMessageBox.warning(self, "提示", "设备未连接")
             return
         dlg = None
@@ -4532,7 +4985,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "安装失败", result)
 
     def on_download_logs(self):
-        if not DeviceManager.connected():
+        if not self._connected:
             QMessageBox.warning(self, "提示", "设备未连接")
             return
         choice = self._pick_client_log_app()
@@ -4588,10 +5041,14 @@ class MainWindow(QMainWindow):
         return choice if accepted else None
 
     def on_download_screen_logs(self):
-        if not DeviceManager.connected():
+        if not self._connected:
             QMessageBox.warning(self, "提示", "设备未连接")
             return
         self._busy_on = "download_screen_logs"
+        try:
+            self._monitor.ignore_disconnect_until = time.time() + 15
+        except Exception:
+            pass
         self._run_async(
             "download_screen_logs",
             lambda: DeviceManager.download_today_logs(
@@ -4609,9 +5066,39 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "下载失败", msg)
 
+def _log_line(msg):
+    """把启动阶段/异常信息追加写入日志文件，便于在别人电脑上排查崩溃。"""
+    try:
+        p = os.path.join(tempfile.gettempdir(), "设备控制台2.0_error.log")
+        try:
+            if os.path.getsize(p) > 512 * 1024:
+                os.remove(p)
+        except Exception:
+            pass
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
 def _install_crash_log():
     """把未捕获异常写入日志文件，便于别人电脑上出问题时排查（无控制台窗口看不到报错）"""
     import traceback
+
+    # 原生崩溃（访问违例等）也记录：faulthandler 钩到本进程的致命信号
+    try:
+        import faulthandler
+        p = os.path.join(tempfile.gettempdir(), "设备控制台2.0_crash.log")
+        try:
+            if os.path.getsize(p) > 512 * 1024:
+                os.remove(p)
+        except Exception:
+            pass
+        _fh = open(p, "a")
+        faulthandler.enable(file=_fh, all_threads=True)
+        globals()["_CRASH_FH"] = _fh  # 保持文件句柄不被回收
+    except Exception:
+        pass
 
     def _hook(exctype, value, tb):
         try:
@@ -4627,17 +5114,53 @@ def _install_crash_log():
             pass
 
     sys.excepthook = _hook
+    try:
+        import threading
+
+        def _thread_hook(args):
+            try:
+                p = os.path.join(tempfile.gettempdir(), "设备控制台2.0_error.log")
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write("==== thread %s ====\n" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                    traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback, file=f)
+            except Exception:
+                pass
+
+        threading.excepthook = _thread_hook
+    except Exception:
+        pass
 
 
 def main():
-    _install_crash_log()
-    # 程序启动最前端：清理上次异常退出可能残留的 scrcpy，避免其脱离本程序独立弹前台
-    kill_scrcpy_tree()
-    app = QApplication(sys.argv)
-    app.setStyleSheet(DARK_STYLE)
-    w = MainWindow()
-    w.show()
-    sys.exit(app.exec())
+    _log_line("=== 启动. exe=%s frozen=%s py=%s plat=%s" % (
+        sys.executable, getattr(sys, "frozen", False),
+        sys.version.split()[0], sys.platform))
+    try:
+        _log_line("meipass=%s cwd=%s" % (getattr(sys, "_MEIPASS", ""), os.getcwd()))
+        _install_crash_log()
+        _log_line("stage: crash log installed")
+        # 不再全局杀 scrcpy.exe：子进程已挂 Job Object，宿主退出会自动回收，
+        # 避免误杀用户自己在用的 scrcpy。
+        app = QApplication(sys.argv)
+        _log_line("stage: QApplication created")
+        app.setStyleSheet(DARK_STYLE)
+        w = MainWindow()
+        _log_line("stage: MainWindow created")
+        w.show()
+        _log_line("stage: window shown")
+        rc = app.exec()
+        _log_line("stage: app.exec returned %s" % rc)
+        sys.exit(rc)
+    except Exception:
+        import traceback
+        try:
+            p = os.path.join(tempfile.gettempdir(), "设备控制台2.0_error.log")
+            with open(p, "a", encoding="utf-8") as f:
+                f.write("==== 启动失败 %s ====\n" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                traceback.print_exc(file=f)
+        except Exception:
+            pass
+        raise
 
 
 if __name__ == "__main__":

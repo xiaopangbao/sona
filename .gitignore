@@ -49,5 +49,14 @@ local.properties
 # Embedded git repository (has its own .git, push separately)
 rea/
 
+# Local-only projects / scratch files (not part of this repository)
+pvz-farm/
+stopwatch-overlay/
+archive/
+capture/
+kldge_upload/
+video_point_motion/
+query
+
 # Logs
 *.log
