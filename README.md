@@ -150,7 +150,15 @@
 
 ```
 ardc_tool/
-├── app.py                     # 主程序（PySide6 界面与全部逻辑）
+├── app.py                     # 程序入口（启动日志、崩溃日志、main）
+├── main_window.py             # 主窗口：四个页面的界面与交互逻辑
+├── theme.py                   # 深色主题样式
+├── winutil.py                 # Win32/进程/路径辅助（API 签名、窗口探测、进程终止等）
+├── core.py                    # 设备管理与后台线程（连接监视、安装/日志下载）
+├── serial_console.py          # 串口终端控件、串口读取线程、uboot 发送线程
+├── tftp_server.py             # 内置 TFTP 服务器（tftpy 懒加载）
+├── embeds.py                  # scrcpy 预览与外部工具窗口嵌入、全屏预览窗口
+├── dialogs.py                 # 对话框（设备路径选择、APK 安装选择）
 ├── 设备控制台2.0.spec          # PyInstaller 打包配置
 ├── mars_xlog_decoder/         # 内置日志解析工具（Flutter）
 ├── platform-tools/            # 内置 adb
